@@ -1,0 +1,111 @@
+name: US30 Quantum Live Engine (30M and 4H)
+
+on:
+  schedule:
+    # 1. Sunday 21:00–23:45 UTC (Reopen window + DST buffer)
+    - cron: '*/15 21-23 * * 0'
+    # 2. Monday through Thursday (All day, every 15 mins)
+    - cron: '*/15 * * * 1-4'
+    # 3. Friday 00:00–22:45 UTC (Stops after Friday close for the weekend)
+    - cron: '*/15 0-22 * * 5'
+  workflow_dispatch:
+    inputs:
+      force_train:
+        description: 'Force AI model retraining (true/false)'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: us30-quantum-pipeline
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PYTHONPATH: .
+      DATABASE_URL: ${{ secrets.DATABASE_URL || secrets.SUPABASE_DB_URL || vars.DATABASE_URL }}
+      # cTrader credentials (used by data.py)
+      CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID || secrets.CLIENT_ID || vars.CTRADER_CLIENT_ID }}
+      CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET || secrets.CLIENT_SECRET || vars.CTRADER_CLIENT_SECRET }}
+      CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN || secrets.ACCESS_TOKEN || vars.CTRADER_ACCESS_TOKEN }}
+      ACCOUNT_ID: ${{ secrets.ACCOUNT_ID || secrets.CTRADER_ACCOUNT_ID || secrets.CTID_TRADER_ACCOUNT_ID || vars.ACCOUNT_ID }}
+      CTRADER_ACCOUNT_ID: ${{ secrets.CTRADER_ACCOUNT_ID || secrets.ACCOUNT_ID || secrets.CTID_TRADER_ACCOUNT_ID || vars.CTRADER_ACCOUNT_ID }}
+      SYMBOL_ID: ${{ secrets.SYMBOL_ID || secrets.CTRADER_SYMBOL_ID || vars.SYMBOL_ID || '1287' }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install "psycopg[binary]==3.1.18" ctrader-open-api==0.9.2 pandas numpy scikit-learn joblib twisted
+          fi
+
+      - name: Set Date Output
+        id: date
+        run: echo "today=$(date -u +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+
+      - name: Restore Model Cache (trained earlier today)
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            model_30m.pkl
+            model_4h.pkl
+            .last_trained_date
+          key: us30-models-${{ runner.os }}-${{ steps.date.outputs.today }}
+
+      - name: 1. Fetch Live Market Data and Spot Price (cTrader)
+        run: python data.py
+
+      - name: 2. Daily AI Model Retraining (Once Per Day or Forced)
+        run: |
+          TODAY_UTC="${{ steps.date.outputs.today }}"
+          FORCE_TRAIN=$(echo "${{ github.event.inputs.force_train }}" | tr '[:upper:]' '[:lower:]')
+
+          if [ "$FORCE_TRAIN" = "true" ]; then
+            echo "Forcing model retrain..."
+            rm -f model_30m.pkl model_4h.pkl .last_trained_date
+          fi
+
+          LAST_TRAINED=""
+          if [ -f .last_trained_date ]; then
+            LAST_TRAINED=$(cat .last_trained_date | tr -d '[:space:]')
+          fi
+
+          if [ "$LAST_TRAINED" != "$TODAY_UTC" ] || [ ! -f "model_30m.pkl" ] || [ ! -f "model_4h.pkl" ]; then
+            echo "Running Daily US30 AI Model Training for UTC date $TODAY_UTC..."
+            python train.py
+            echo "$TODAY_UTC" > .last_trained_date
+          else
+            echo "Skipping training! US30 models already trained today ($TODAY_UTC)."
+          fi
+
+      - name: Save Model Cache
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            model_30m.pkl
+            model_4h.pkl
+            .last_trained_date
+          key: us30-models-${{ runner.os }}-${{ steps.date.outputs.today }}
+
+      - name: 3. Run AI Prediction Engine
+        run: python predict.py
